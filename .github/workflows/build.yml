@@ -1,0 +1,130 @@
+name: Build MiYume Venus Kernel (SCHEDSTATS + DEBUGFS) -> AnyKernel3
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Device codename: venus (Mi 11) / star (11 Ultra) / haydn (K40 Pro+)'
+        required: false
+        default: 'venus'
+      kernel_repo:
+        description: 'Upstream kernel repo (owner/name)'
+        required: false
+        default: 'MiYume0721/android_kernel_xiaomi_sm8350_miyume'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential flex bison bc ccache \
+            libssl-dev libelf-dev libdw-dev zlib1g-dev \
+            rsync cpio xz-utils zstd lz4 zip unzip \
+            device-tree-compiler gcc make
+          echo "=== toolchain (Ubuntu default Clang 18) ==="
+          clang --version | head -2
+          ld.lld --version | head -1
+
+      - name: Clone kernel source + submodules (BakaSU / KernelSU)
+        run: |
+          git clone --depth 1 \
+            "https://github.com/${{ github.event.inputs.kernel_repo }}.git" kernel
+          cd kernel
+          git submodule update --init --recursive
+          echo "kernel HEAD : $(git rev-parse --short HEAD)"
+          echo "KSU HEAD    : $(git -C KernelSU rev-parse --short HEAD)"
+
+      - name: Enable CONFIG_SCHEDSTATS + CONFIG_DEBUG_FS in defconfig
+        run: |
+          cd kernel
+          DEF="arch/arm64/configs/${{ github.event.inputs.device }}_defconfig"
+          echo "patching $DEF"
+          sed -i 's/^# CONFIG_SCHEDSTATS is not set$/CONFIG_SCHEDSTATS=y/' "$DEF"
+          grep -q '^CONFIG_SCHEDSTATS=y$' "$DEF" || echo 'CONFIG_SCHEDSTATS=y' >> "$DEF"
+          grep -q '^CONFIG_DEBUG_FS=y$'   "$DEF" || echo 'CONFIG_DEBUG_FS=y' >> "$DEF"
+          echo "--- verify defconfig ---"
+          grep -nE 'CONFIG_SCHEDSTATS|CONFIG_DEBUG_FS|CONFIG_KSU=|CONFIG_KSU_SUSFS=' "$DEF"
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: miyume-${{ github.event.inputs.device }}-schedstats-debugfs
+          max-size: 2G
+
+      - name: Build kernel (LLVM=1) + verify config gate
+        run: |
+          cd kernel
+          export PATH="/usr/lib/ccache:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          make -j$(nproc) O=out "${{ github.event.inputs.device }}_defconfig"
+          make -j$(nproc) O=out olddefconfig
+          echo "--- .config gate ---"
+          for s in CONFIG_SCHEDSTATS CONFIG_DEBUG_FS CONFIG_KSU CONFIG_KSU_SUSFS; do
+            grep -qx "$s=y" out/.config && echo "OK $s=y" || { echo "::error::$s=y missing"; exit 1; }
+          done
+          echo "--- build Image + modules ---"
+          make -j$(nproc) O=out Image modules
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m3 'Linux version' || true
+
+      - name: Package AnyKernel3
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cd ak3
+          rm -rf .git .github patch README.md
+          mkdir -p patch
+          cp ../kernel/out/arch/arm64/boot/Image .
+          sed -i 's/^kernel.string=.*/kernel.string=MiYume HoshinoNeko (SCHEDSTATS+DEBUGFS) by CI/' anykernel.sh
+          sed -i 's/^device.name1=.*/device.name1=${{ github.event.inputs.device }}/' anykernel.sh
+          for i in 2 3 4 5; do sed -i "s/^device.name$i=.*/device.name$i=/" anykernel.sh; done
+          sed -i 's#^BLOCK=.*#BLOCK=/dev/block/bootdevice/by-name/boot;#' anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' anykernel.sh
+          sed -i '/^backup_file /d;/^replace_string /d;/^insert_line /d;/^append_file /d;/^patch_fstab /d' anykernel.sh
+          bash -n anykernel.sh && echo "anykernel.sh syntax OK"
+          chmod +x anykernel.sh
+          NAME="AnyKernel3-${{ github.event.inputs.device }}-schedstats-debugfs-$(date +%Y%m%d)"
+          zip -r9 "../${NAME}.zip" . -x "*.git*" > /dev/null
+          cd ..
+          ls -lh "${NAME}.zip"
+          echo "AK3_NAME=${NAME}" >> $GITHUB_ENV
+          echo "AK3_PATH=${PWD}/${NAME}.zip" >> $GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.AK3_NAME }}
+          path: ${{ env.AK3_PATH }}
+          if-no-files-found: error
+
+      - name: Publish test release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ak3-${{ github.event.inputs.device }}-${{ github.run_number }}
+          name: MiYume ${{ github.event.inputs.device }} - SCHEDSTATS + DEBUGFS
+          body: |
+            AnyKernel3 package: MiYume HoshinoNeko 5.4.302
+
+            - Enabled: CONFIG_SCHEDSTATS=y, CONFIG_DEBUG_FS=y
+            - Preserved: KernelSU (BakaSU) + SUSFS (from defconfig)
+            - Toolchain: Ubuntu Clang 18 / LLVM=1
+            - NOT verified on device. Keep a stock boot.img backup.
+          files: ${{ env.AK3_PATH }}
+          prerelease: true
+          draft: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
