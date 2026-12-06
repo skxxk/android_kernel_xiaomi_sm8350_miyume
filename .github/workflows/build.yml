@@ -34,6 +34,7 @@ jobs:
             build-essential flex bison bc ccache \
             libssl-dev libelf-dev libdw-dev zlib1g-dev \
             rsync cpio xz-utils zstd lz4 zip unzip \
+            lld llvm clang \
             device-tree-compiler gcc make
           echo "=== toolchain (Ubuntu default Clang 18) ==="
           clang --version | head -2
@@ -54,8 +55,10 @@ jobs:
           DEF="arch/arm64/configs/${{ github.event.inputs.device }}_defconfig"
           echo "patching $DEF"
           sed -i 's/^# CONFIG_SCHEDSTATS is not set$/CONFIG_SCHEDSTATS=y/' "$DEF"
-          grep -q '^CONFIG_SCHEDSTATS=y$' "$DEF" || echo 'CONFIG_SCHEDSTATS=y' >> "$DEF"
-          grep -q '^CONFIG_DEBUG_FS=y$'   "$DEF" || echo 'CONFIG_DEBUG_FS=y' >> "$DEF"
+          # 确保文件以换行结尾再追加，避免粘行（如 CFI_PERMISSIVE=yCONFIG_DEBUG_FS=y）
+          [ -n "$(tail -c 1 "$DEF")" ] && printf '\n' >> "$DEF"
+          grep -q '^CONFIG_SCHEDSTATS=y$' "$DEF" || printf 'CONFIG_SCHEDSTATS=y\n' >> "$DEF"
+          grep -q '^CONFIG_DEBUG_FS=y$'   "$DEF" || printf 'CONFIG_DEBUG_FS=y\n' >> "$DEF"
           echo "--- verify defconfig ---"
           grep -nE 'CONFIG_SCHEDSTATS|CONFIG_DEBUG_FS|CONFIG_KSU=|CONFIG_KSU_SUSFS=' "$DEF"
 
